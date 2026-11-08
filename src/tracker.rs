@@ -5,6 +5,7 @@ use input::Event;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::layout::{Layout, Modifier, Typed, Typing};
 use crate::parser::Keys;
 
 const SCROLL_HOLD_MS: u64 = 500; // how long a scroll "press" lasts
@@ -26,8 +27,13 @@ struct ScrollState {
 pub struct Observed {
     pub key: u32,
     pub state: KeyState,
-    /// The combo to match bindings against, when this is a new press.
+    /// The combo to match bindings against, when this is a new press: the
+    /// held keys, then the key pressed.
     pub combo: Option<Vec<u32>>,
+    /// What a pressed keyboard key typed
+    pub typed: Option<Typed>,
+    /// The modifier each held key in the combo acts as, in the same order
+    pub held_modifiers: Vec<Option<Modifier>>,
 }
 
 /// Turns input events into the combos bindings are matched against. Shared
@@ -37,18 +43,21 @@ pub struct Tracker {
     /// Keys that are remembered while held and put in front of the next key
     /// pressed to make a combo
     modifiers: Vec<u32>,
+    typing: Typing,
     active_keys: Vec<u32>,
     key_states: HashMap<u32, KeyState>,
     scroll_states: HashMap<ScrollDir, ScrollState>,
 }
 
 impl Tracker {
-    /// A tracker that treats `modifiers` (see `Layout::modifier_keys`) and
-    /// Space as modifiers.
-    pub fn new(mut modifiers: Vec<u32>) -> Self {
+    /// A tracker for a keyboard layout, which treats the layout's modifier
+    /// keys and Space as modifiers.
+    pub fn new(layout: &Layout) -> Self {
+        let mut modifiers = layout.modifier_keys();
         modifiers.push(Keys::Space as u32);
         Tracker {
             modifiers,
+            typing: layout.typing(),
             active_keys: Vec::new(),
             key_states: HashMap::new(),
             scroll_states: HashMap::new(),
@@ -79,7 +88,11 @@ impl Tracker {
     pub fn key(&mut self, key: u32, state: KeyState) -> Observed {
         // Make the combo before remembering a pressed modifier, so pressing
         // Alt on its own is [Alt] rather than [Alt, Alt].
-        let observed = self.transition(key, state);
+        let mut observed = self.transition(key, state);
+        let typed = self.typing.key(key, state == KeyState::Pressed);
+        if observed.combo.is_some() {
+            observed.typed = typed;
+        }
         if self.modifiers.contains(&key) {
             match state {
                 KeyState::Pressed if !self.active_keys.contains(&key) => self.active_keys.push(key),
@@ -143,7 +156,11 @@ impl Tracker {
             debug!("Pressed key {} ({:#x}), combo: {:?}", key, key, combo);
             combo
         });
-        Observed { key, state, combo }
+        let held_modifiers = match &combo {
+            Some(_) => self.active_keys.iter().map(|key| self.typing.modifier_of(*key)).collect(),
+            None => Vec::new(),
+        };
+        Observed { key, state, combo, typed: None, held_modifiers }
     }
 }
 
@@ -182,7 +199,7 @@ mod tests {
     use super::*;
 
     fn tracker() -> Tracker {
-        Tracker::new(crate::layout::Layout::from_names("us", "", "", "test").unwrap().modifier_keys())
+        Tracker::new(&Layout::from_names("us", "", "", "test").unwrap())
     }
 
     fn press(tracker: &mut Tracker, key: Keys) -> Option<Vec<u32>> {

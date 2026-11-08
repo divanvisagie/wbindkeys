@@ -12,6 +12,8 @@ bind("MOD+1", mark("mod-1"))
 -- & is Shift+7, so this adds the Shift; _ is written out in full
 bind("MOD+&", mark("mod-amp"))
 bind("MOD+SHIFT+DASH", mark("mod-shift-dash"))
+-- > is typed with Shift and the . key
+bind("MOD+>", mark("mod-greater"))
 
 -- ALT matches either side, RIGHTALT only the right
 bind("ALT+E", mark("alt-e"))

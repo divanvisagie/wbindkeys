@@ -201,12 +201,18 @@ Any other xkb keysym name, such as XF86AudioMute.
 .Pp
 Keys follow the keyboard layout: a binding means the keys labelled with it,
 so on a French keyboard ALT+A is the key labelled A.
-A character that needs Shift or AltGr adds it to the binding: on a US
-keyboard MOD+& is Super+Shift+7.
-With several layouts, characters are looked up in the first one, then the
-others.
+Characters are matched by what is typed: MOD+> runs when > is typed with
+Super held, whichever key and Shift or AltGr that takes in the layout.
+Bindings like SHIFT+A and MOD+SHIFT+7 match the key with Shift held.
+A binding has one key besides its modifiers and SPACE, which can be held
+like one.
 Modifiers can be pressed in any order.
 A key name the layout doesn't have is an error at startup.
+.Pp
+With several layouts, characters are matched in the first one.
+.Nm
+can't tell when the layout is switched, so characters only a later layout
+has match the key that types them in that layout.
 .Pp
 The layout is the one the compositor uses.
 To choose one yourself, call

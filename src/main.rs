@@ -252,7 +252,7 @@ fn main() {
     });
     debug!("Config loaded, listening for input events");
 
-    let mut tracker = Tracker::new(layout.modifier_keys());
+    let mut tracker = Tracker::new(&layout);
     loop {
         input.dispatch().unwrap();
 

@@ -136,7 +136,9 @@ Key names are case-insensitive and joined with `+`. They follow your keyboard la
 | Other keys | `ESCAPE`, `ENTER`, `BACKSPACE`, `TAB`, `BACKTICK`, `COMMA`, `PERIOD`, `SLASH`, `BACKSLASH`, `SEMICOLON`, `QUOTE`, `DASH`, `EQUAL`, `LEFTSQUARE`, `RIGHTSQUARE`, and any [xkb keysym name](https://github.com/xkbcommon/libxkbcommon/blob/master/include/xkbcommon/xkbcommon-keysyms.h), like `XF86AudioMute` |
 | Mouse | `MOUSE1`–`MOUSE10`, `SCROLLUP`, `SCROLLDOWN`, `SCROLLLEFT`, `SCROLLRIGHT` |
 
-A character that needs Shift or AltGr adds it to the binding: on a US keyboard `MOD+&` is Super+Shift+7, and on French `MOD+@` is Super+AltGr+0. With several layouts, characters are looked up in the first one, then the others.
+Characters are matched by what you type: `MOD+>` runs when you type `>` with Super held, whichever key and Shift or AltGr that takes in your layout (Shift and `.` on US, Shift and the `<>` key on Swedish). Writing the modifier as well is fine, so `MOD+SHIFT+>`, and bindings like `SHIFT+A` and `MOD+SHIFT+7` match the key with Shift held, as before. A binding has one key besides its modifiers (and `SPACE`, which can be held like one).
+
+With several layouts, characters are matched in the first one. wbindkeys can't tell when you switch layouts, so characters only a later layout has, like `å` with `us,se`, match the key that types them in that layout.
 
 `ALT`, `CTRL`, `SHIFT`, `MOD` and `ALTGR` match every key that acts as that modifier, on either side of the keyboard, including keys your layout options change, like Caps Lock set to act as Ctrl; use the `LEFT…` and `RIGHT…` names to bind only one side. If a combo matches more than one binding, the one-sided binding wins, so with both `ALT+E` and `RIGHTALT+E` bound, Right Alt+E runs the `RIGHTALT+E` command. Modifiers can be pressed in any order. A key name your layout doesn't have is an error when wbindkeys starts.
 

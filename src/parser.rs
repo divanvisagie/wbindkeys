@@ -1,4 +1,5 @@
-use crate::layout::{Layout, Modifier};
+use crate::layout::{Found, Layout, Modifier};
+use crate::tracker::Observed;
 use xkbcommon::xkb::{self, Keysym};
 
 /// Linux key codes. Keys in bindings are looked up in the keyboard layout,
@@ -81,6 +82,8 @@ pub enum Keys {
     PageDown = 0x6D,
     Comma = 0x33,
     Period = 0x34,
+    /// The extra key next to left Shift on ISO keyboards (KEY_102ND)
+    LessGreater = 0x56,
     Slash = 0x35,
     LeftSquare = 0x1a,
     RightSquare = 0x1b,
@@ -118,43 +121,86 @@ enum Name {
     Pointer(Keys),
 }
 
-/// Parses a binding like "ALT+T" into the key codes that can satisfy each of
-/// its parts, looking every key up in the keyboard layout, so a binding
-/// means the keys the user sees. Characters that need a modifier add it,
-/// e.g. "MOD+&" on a US keyboard is Super+Shift+7. `ALT`, `CTRL`, `SHIFT`,
-/// `MOD` and `ALTGR` accept every key that acts as that modifier.
-pub fn parse_binding(binding: &str, layout: &Layout) -> Result<Vec<Vec<u32>>, String> {
-    let mut parts: Vec<Vec<u32>> = Vec::new();
-    let mut implied: Vec<Modifier> = Vec::new();
+/// The key that sets a binding off.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// A character or named key, matched by what the pressed key types.
+    /// `elsewhere` is where a later layout types it, for characters the
+    /// first layout doesn't have.
+    Typed { keysym: Keysym, elsewhere: Option<Found> },
+    /// A mouse button or scroll
+    Pointer(u32),
+    /// None: the binding is only modifiers, pressed in any order
+    Modifiers,
+}
+
+/// A binding looked up in a layout: the keys to hold, and what sets it off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parsed {
+    /// The key codes that can satisfy each held part, e.g. both Alt keys for ALT
+    pub held: Vec<Vec<u32>>,
+    pub target: Target,
+}
+
+impl Parsed {
+    /// How many keys the binding accepts, so the most specific binding can
+    /// win when several match.
+    pub fn choices(&self) -> usize {
+        self.held.iter().map(Vec::len).sum()
+    }
+}
+
+/// Parses a binding like "ALT+T" into the keys to hold and the key that sets
+/// it off, looking names up in the keyboard layout. Characters and named keys
+/// are matched by what the pressed key types (see `match_rank`), so a binding
+/// means what the user sees. `ALT`, `CTRL`, `SHIFT`, `MOD` and `ALTGR` accept
+/// every key that acts as that modifier.
+pub fn parse_binding(binding: &str, layout: &Layout) -> Result<Parsed, String> {
+    let mut held: Vec<Vec<u32>> = Vec::new();
+    let mut targets: Vec<(Name, String)> = Vec::new();
 
     for token in binding.split('+') {
-        let keys = match name(token)? {
-            Name::Modifier(modifier) => modifier_keys(layout, modifier),
-            Name::OneSided(keysym, usual) => match layout.find(keysym) {
-                Some((keys, _)) => keys,
+        match name(token)? {
+            Name::Modifier(modifier) => held.push(sorted(modifier_keys(layout, modifier))),
+            Name::OneSided(keysym, usual) => held.push(sorted(match layout.find(keysym) {
+                Some(found) => found.keys,
                 None => vec![usual as u32],
-            },
-            Name::Keysym(keysym, shown) => {
-                let (keys, modifiers) = layout.find(keysym).ok_or_else(|| {
-                    format!("no key types {} in your keyboard layout ({})", shown, layout.names().join(", "))
-                })?;
-                implied.extend(modifiers);
-                keys
-            }
-            Name::Pointer(key) => vec![key as u32],
-        };
-        parts.push(sorted(keys));
-    }
-
-    // Add the modifiers characters need, unless the binding already has a
-    // key that acts as that modifier, e.g. SHIFT or LEFTSHIFT.
-    for modifier in implied {
-        let keys = modifier_keys(layout, modifier);
-        if !parts.iter().any(|part| part.iter().all(|key| keys.contains(key))) {
-            parts.push(keys);
+            })),
+            other => targets.push((other, token.to_string())),
         }
     }
-    Ok(parts)
+
+    // SPACE can be held like a modifier when there's another key to press.
+    if targets.len() > 1 {
+        let (spaces, others): (Vec<_>, Vec<_>) =
+            targets.into_iter().partition(|(name, _)| matches!(name, Name::Keysym(Keysym::space, _)));
+        for _ in &spaces {
+            held.push(sorted(layout.find(Keysym::space).map(|found| found.keys).unwrap_or_default()));
+        }
+        targets = others;
+    }
+
+    let target = match targets.len() {
+        0 => Target::Modifiers,
+        1 => match targets.pop().unwrap().0 {
+            Name::Pointer(key) => Target::Pointer(key as u32),
+            Name::Keysym(keysym, shown) => {
+                let found = layout.find(keysym).ok_or_else(|| {
+                    format!("no key types {} in your keyboard layout ({})", shown, layout.names().join(", "))
+                })?;
+                Target::Typed { keysym, elsewhere: (found.layout > 0).then_some(found) }
+            }
+            Name::Modifier(_) | Name::OneSided(..) => unreachable!(),
+        },
+        _ => {
+            let names: Vec<_> = targets.iter().map(|(_, token)| token.as_str()).collect();
+            return Err(format!(
+                "a binding can only have one key besides modifiers and SPACE, not {}",
+                names.join(" and ")
+            ));
+        }
+    };
+    Ok(Parsed { held, target })
 }
 
 /// What a token in a binding names, case-insensitively.
@@ -257,17 +303,56 @@ fn sorted(mut keys: Vec<u32>) -> Vec<u32> {
     keys
 }
 
-/// Whether a pressed combo (held keys and the key just pressed) satisfies a
-/// parsed binding. Each part needs its own key, in any order.
-pub fn matches(binding: &[Vec<u32>], combo: &[u32]) -> bool {
-    fn assign(parts: &[Vec<u32>], keys: &mut Vec<u32>) -> bool {
+/// Whether a key press sets a binding off, and how directly: 0 when the key
+/// typed the binding's character (or the binding is modifiers or a mouse
+/// button), 1 when only its unmodified character matched, as for SHIFT+A, and
+/// 2 when it's where a later layout types the character. None if it doesn't
+/// match.
+pub fn match_rank(parsed: &Parsed, observed: &Observed) -> Option<u8> {
+    let combo = observed.combo.as_ref()?;
+    let (pressed, held) = combo.split_last()?;
+    match &parsed.target {
+        Target::Modifiers => assign(&parsed.held, combo, &[]).then_some(0),
+        Target::Pointer(key) => (pressed == key && assign(&parsed.held, held, &[])).then_some(0),
+        Target::Typed { keysym, elsewhere } => {
+            let typed = observed.typed.as_ref()?;
+            // Held keys that act as one of these modifiers may be held without
+            // being in the binding.
+            let acting_as = |modifiers: &[Modifier]| -> Vec<u32> {
+                held.iter()
+                    .zip(&observed.held_modifiers)
+                    .filter(|(_, modifier)| modifier.is_some_and(|modifier| modifiers.contains(&modifier)))
+                    .map(|(key, _)| *key)
+                    .collect()
+            };
+            if typed.keysym == *keysym && assign(&parsed.held, held, &acting_as(&typed.consumed)) {
+                return Some(0);
+            }
+            if typed.base == *keysym && assign(&parsed.held, held, &[]) {
+                return Some(1);
+            }
+            let found = elsewhere.as_ref()?;
+            let needed_held = found
+                .modifiers
+                .iter()
+                .all(|modifier| observed.held_modifiers.contains(&Some(*modifier)));
+            (found.keys.contains(pressed) && needed_held && assign(&parsed.held, held, &acting_as(&found.modifiers)))
+                .then_some(2)
+        }
+    }
+}
+
+/// Whether each part can have its own key from `keys`, in any order, with
+/// any keys left over in `optional`.
+fn assign(parts: &[Vec<u32>], keys: &[u32], optional: &[u32]) -> bool {
+    fn go(parts: &[Vec<u32>], keys: &mut Vec<u32>, optional: &[u32]) -> bool {
         let Some((part, rest)) = parts.split_first() else {
-            return keys.is_empty();
+            return keys.iter().all(|key| optional.contains(key));
         };
         for i in 0..keys.len() {
             if part.contains(&keys[i]) {
                 let key = keys.remove(i);
-                if assign(rest, keys) {
+                if go(rest, keys, optional) {
                     return true;
                 }
                 keys.insert(i, key);
@@ -275,170 +360,192 @@ pub fn matches(binding: &[Vec<u32>], combo: &[u32]) -> bool {
         }
         false
     }
-    binding.len() == combo.len() && assign(binding, &mut combo.to_vec())
+    go(parts, &mut keys.to_vec(), optional)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracker::Tracker;
+    use input::event::keyboard::KeyState;
 
-    fn us() -> Layout {
-        Layout::from_names("us", "", "", "test").unwrap()
+    fn layout(names: &str) -> Layout {
+        Layout::from_names(names, "", "", "test").unwrap()
     }
 
-    fn parse(binding: &str, layout: &Layout) -> Vec<Vec<u32>> {
+    fn parse(binding: &str, layout: &Layout) -> Parsed {
         parse_binding(binding, layout).unwrap()
     }
 
-    #[test]
-    fn named_keys_on_a_us_keyboard() {
-        let test_cases = [
-            ("LeftShift", Keys::LeftShift),
-            ("LeftCtrl", Keys::LeftCtrl),
-            ("LeftMod", Keys::LeftMod),
-            ("LeftAlt", Keys::LeftAlt),
-            ("RightShift", Keys::RightShift),
-            ("RightCtrl", Keys::RightCtrl),
-            ("RightMod", Keys::RightMod),
-            ("RightAlt", Keys::RightAlt),
-            ("Space", Keys::Space),
-            ("Enter", Keys::Enter),
-            ("Backspace", Keys::Backspace),
-            ("Tab", Keys::Tab),
-            ("Escape", Keys::Escape),
-            ("Up", Keys::Up),
-            ("Down", Keys::Down),
-            ("Left", Keys::Left),
-            ("Right", Keys::Right),
-            ("Insert", Keys::Insert),
-            ("Delete", Keys::Delete),
-            ("Home", Keys::Home),
-            ("End", Keys::End),
-            ("PageUp", Keys::PageUp),
-            ("PageDown", Keys::PageDown),
-            ("Comma", Keys::Comma),
-            ("Period", Keys::Period),
-            ("Slash", Keys::Slash),
-            ("LeftSquare", Keys::LeftSquare),
-            ("RightSquare", Keys::RightSquare),
-            ("SemiColon", Keys::SemiColon),
-            ("Quote", Keys::Quote),
-            ("BackSlash", Keys::BackSlash),
-            ("Dash", Keys::Dash),
-            ("Equal", Keys::Equal),
-            ("BackTick", Keys::BackTick),
-            ("A", Keys::A),
-            ("q", Keys::Q),
-            ("Z", Keys::Z),
-            ("0", Keys::Num0),
-            ("1", Keys::Num1),
-            ("9", Keys::Num9),
-            ("F1", Keys::F1),
-            ("F12", Keys::F12),
-            ("Mouse1", Keys::Mouse1),
-            ("Mouse10", Keys::Mouse10),
-            ("ScrollUp", Keys::ScrollUp),
-        ];
+    fn typed(ch: char) -> Target {
+        Target::Typed { keysym: xkb::utf32_to_keysym(ch as u32), elsewhere: None }
+    }
 
-        let us = us();
-        for (input, expected) in test_cases {
-            assert_eq!(parse(input, &us), vec![vec![expected as u32]], "Failed for input: {}", input);
+    /// Presses keys in order on a fresh keyboard and says whether the last
+    /// press sets the binding off.
+    fn fires(binding: &str, layout: &Layout, keys: &[Keys]) -> bool {
+        let parsed = parse(binding, layout);
+        let mut tracker = Tracker::new(layout);
+        let mut last = None;
+        for key in keys {
+            last = Some(tracker.key(*key as u32, KeyState::Pressed));
         }
+        match_rank(&parsed, &last.unwrap()).is_some()
     }
 
     #[test]
-    fn keys_follow_the_layout() {
-        let fr = Layout::from_names("fr", "", "", "test").unwrap();
-        let super_keys = vec![Keys::LeftMod as u32, Keys::RightMod as u32];
-        let shift_keys = vec![Keys::LeftShift as u32, Keys::RightShift as u32];
-        // The keys labelled & and _ on AZERTY
-        assert_eq!(parse("MOD+&", &fr), vec![super_keys.clone(), vec![Keys::Num1 as u32]]);
-        assert_eq!(parse("MOD+_", &fr), vec![super_keys.clone(), vec![Keys::Num8 as u32]]);
-        // A is where Q is on QWERTY, and digits need Shift
-        assert_eq!(parse("ALT+A", &fr), vec![vec![Keys::LeftAlt as u32], vec![Keys::Q as u32]]);
-        assert_eq!(parse("MOD+8", &fr), vec![super_keys.clone(), vec![Keys::Num8 as u32], shift_keys]);
-        // @ is AltGr+0
-        assert_eq!(
-            parse("MOD+@", &fr),
-            vec![super_keys, vec![Keys::Num0 as u32], vec![Keys::RightAlt as u32]]
-        );
+    fn named_keys_are_what_they_type() {
+        let us = layout("us");
+        let test_cases = [
+            ("Space", Keysym::space),
+            ("Enter", Keysym::Return),
+            ("Backspace", Keysym::BackSpace),
+            ("Tab", Keysym::Tab),
+            ("Escape", Keysym::Escape),
+            ("Up", Keysym::Up),
+            ("PageDown", Keysym::Next),
+            ("Comma", Keysym::comma),
+            ("Dash", Keysym::minus),
+            ("Quote", Keysym::apostrophe),
+            ("BackTick", Keysym::grave),
+            ("LeftSquare", Keysym::bracketleft),
+            ("Plus", Keysym::plus),
+            ("A", Keysym::a),
+            ("a", Keysym::a),
+            ("1", Keysym::_1),
+            ("F12", Keysym::F12),
+            ("XF86AudioMute", Keysym::XF86_AudioMute),
+        ];
+        for (input, keysym) in test_cases {
+            let expected = Parsed { held: vec![], target: Target::Typed { keysym, elsewhere: None } };
+            assert_eq!(parse(input, &us), expected, "Failed for input: {}", input);
+        }
+        assert_eq!(parse("Mouse4", &us).target, Target::Pointer(Keys::Mouse4 as u32));
+        assert_eq!(parse("ScrollUp", &us).target, Target::Pointer(Keys::ScrollUp as u32));
     }
 
     #[test]
-    fn characters_add_the_modifiers_they_need() {
-        let us = us();
-        let super_keys = vec![Keys::LeftMod as u32, Keys::RightMod as u32];
-        let shift_keys = vec![Keys::LeftShift as u32, Keys::RightShift as u32];
-        assert_eq!(parse("MOD+&", &us), vec![super_keys.clone(), vec![Keys::Num7 as u32], shift_keys.clone()]);
-        assert_eq!(parse("MOD+PLUS", &us), vec![super_keys.clone(), vec![Keys::Equal as u32], shift_keys.clone()]);
-        // Writing the modifier as well doesn't add it twice
-        assert_eq!(parse("MOD+SHIFT+_", &us), vec![super_keys.clone(), shift_keys, vec![Keys::Dash as u32]]);
-        assert_eq!(
-            parse("MOD+LEFTSHIFT+_", &us),
-            vec![super_keys, vec![Keys::LeftShift as u32], vec![Keys::Dash as u32]]
-        );
+    fn modifiers_are_held_keys() {
+        let us = layout("us");
+        assert_eq!(parse("ALT+T", &us), Parsed { held: vec![vec![56, 100]], target: typed('t') });
+        assert_eq!(parse("LEFTALT+T", &us).held, vec![vec![56]]);
+        assert_eq!(parse("RIGHTMOD+T", &us).held, vec![vec![126]]);
+        assert_eq!(parse("SPACE+T", &us).held, vec![vec![57]]);
+        assert_eq!(parse("SHIFT+ALT", &us), Parsed { held: vec![vec![42, 54], vec![56, 100]], target: Target::Modifiers });
     }
 
     #[test]
-    fn keysym_names_can_be_used() {
-        assert_eq!(parse("XF86AudioMute", &us()), vec![vec![113]]); // KEY_MUTE
-        assert_eq!(parse("ALT+XF86AudioRaiseVolume", &us()), vec![vec![56, 100], vec![115]]); // KEY_VOLUMEUP
+    fn characters_match_what_is_typed() {
+        let us = layout("us");
+        use Keys::*;
+        // > is Shift+. on US, and the Shift is part of typing it
+        assert!(fires("MOD+>", &us, &[LeftMod, LeftShift, Period]));
+        assert!(fires("MOD+>", &us, &[RightShift, LeftMod, Period]));
+        assert!(!fires("MOD+>", &us, &[LeftMod, Period]));
+        assert!(fires("MOD+&", &us, &[LeftMod, LeftShift, Num7]));
+        assert!(!fires("MOD+&", &us, &[LeftMod, Num7]));
+        // Writing the Shift as well is fine
+        assert!(fires("MOD+SHIFT+&", &us, &[LeftMod, LeftShift, Num7]));
+        // Other modifiers still have to be in the binding
+        assert!(!fires("MOD+>", &us, &[LeftMod, LeftCtrl, LeftShift, Period]));
     }
 
     #[test]
-    fn unknown_names_are_an_error() {
-        let us = us();
+    fn characters_follow_the_layout() {
+        use Keys::*;
+        let se = layout("se");
+        // > is Shift and the <> key next to left Shift; Shift+. types :
+        assert!(fires("MOD+>", &se, &[LeftMod, LeftShift, Keys::LessGreater]));
+        assert!(!fires("MOD+>", &se, &[LeftMod, LeftShift, Period]));
+        assert!(fires("MOD+:", &se, &[LeftMod, LeftShift, Period]));
+
+        let fr = layout("fr");
+        assert!(fires("MOD+&", &fr, &[LeftMod, Num1]));
+        assert!(fires("MOD+_", &fr, &[LeftMod, Num8]));
+        assert!(fires("ALT+A", &fr, &[LeftAlt, Q]));
+        assert!(!fires("ALT+A", &fr, &[LeftAlt, A]));
+        assert!(fires("MOD+8", &fr, &[LeftMod, LeftShift, Num8]));
+        assert!(fires("MOD+@", &fr, &[LeftMod, RightAlt, Num0])); // AltGr+0
+    }
+
+    #[test]
+    fn modified_letters_and_keys_still_match() {
+        use Keys::*;
+        let us = layout("us");
+        assert!(fires("SHIFT+A", &us, &[LeftShift, A]));
+        assert!(!fires("A", &us, &[LeftShift, A]), "Shift wasn't in the binding");
+        assert!(fires("MOD+SHIFT+DASH", &us, &[RightMod, RightShift, Dash]));
+        assert!(fires("MOD+SHIFT+7", &us, &[LeftMod, LeftShift, Num7]));
+        assert!(fires("CTRL+ALT+T", &us, &[LeftAlt, LeftCtrl, T]));
+    }
+
+    #[test]
+    fn characters_only_a_later_layout_has_use_its_key() {
+        use Keys::*;
+        let us_se = layout("us,se");
+        // The first layout is active, where that key types [
+        assert!(fires("MOD+å", &us_se, &[LeftMod, LeftSquare]));
+        assert!(!fires("MOD+å", &us_se, &[LeftMod, RightSquare]));
+    }
+
+    #[test]
+    fn bad_bindings_are_an_error() {
+        let us = layout("us");
         assert_eq!(parse_binding("ALT+NOPE", &us), Err("unknown key name \"NOPE\"".to_string()));
         assert!(parse_binding("MOD+ж", &us).unwrap_err().starts_with("no key types ж in your keyboard layout"));
         assert!(parse_binding("MOD++", &us).unwrap_err().contains("use PLUS"));
+        assert!(parse_binding("A+B", &us).unwrap_err().contains("only have one key besides modifiers"));
     }
 
     #[test]
     fn generic_modifiers_match_either_side() {
-        let us = us();
-        let test_cases = [
-            ("ALT+T", Keys::LeftAlt, Keys::RightAlt),
-            ("CTRL+T", Keys::LeftCtrl, Keys::RightCtrl),
-            ("SHIFT+T", Keys::LeftShift, Keys::RightShift),
-            ("MOD+T", Keys::LeftMod, Keys::RightMod),
-        ];
-
-        for (input, left, right) in test_cases {
-            let binding = parse(input, &us);
-            assert!(matches(&binding, &[left as u32, Keys::T as u32]), "left side failed for {}", input);
-            assert!(matches(&binding, &[right as u32, Keys::T as u32]), "right side failed for {}", input);
+        use Keys::*;
+        let us = layout("us");
+        for (binding, left, right) in [
+            ("ALT+T", LeftAlt, RightAlt),
+            ("CTRL+T", LeftCtrl, RightCtrl),
+            ("SHIFT+T", LeftShift, RightShift),
+            ("MOD+T", LeftMod, RightMod),
+        ] {
+            assert!(fires(binding, &us, &[left, T]), "left side failed for {}", binding);
+            assert!(fires(binding, &us, &[right, T]), "right side failed for {}", binding);
         }
     }
 
     #[test]
     fn sided_modifiers_match_one_side() {
-        let us = us();
-        let test_cases = [
-            ("LEFTALT+T", Keys::LeftAlt, Keys::RightAlt),
-            ("RIGHTALT+T", Keys::RightAlt, Keys::LeftAlt),
-            ("LEFTCTRL+T", Keys::LeftCtrl, Keys::RightCtrl),
-            ("RIGHTCTRL+T", Keys::RightCtrl, Keys::LeftCtrl),
-            ("LEFTSHIFT+T", Keys::LeftShift, Keys::RightShift),
-            ("RIGHTSHIFT+T", Keys::RightShift, Keys::LeftShift),
-            ("LEFTMOD+T", Keys::LeftMod, Keys::RightMod),
-            ("RIGHTMOD+T", Keys::RightMod, Keys::LeftMod),
-        ];
-
-        for (input, side, other) in test_cases {
-            let binding = parse(input, &us);
-            assert!(matches(&binding, &[side as u32, Keys::T as u32]), "{} should match its own side", input);
-            assert!(!matches(&binding, &[other as u32, Keys::T as u32]), "{} should not match the other side", input);
+        use Keys::*;
+        let us = layout("us");
+        for (binding, side, other) in [
+            ("LEFTALT+T", LeftAlt, RightAlt),
+            ("RIGHTALT+T", RightAlt, LeftAlt),
+            ("LEFTCTRL+T", LeftCtrl, RightCtrl),
+            ("RIGHTCTRL+T", RightCtrl, LeftCtrl),
+            ("LEFTSHIFT+T", LeftShift, RightShift),
+            ("RIGHTSHIFT+T", RightShift, LeftShift),
+            ("LEFTMOD+T", LeftMod, RightMod),
+            ("RIGHTMOD+T", RightMod, LeftMod),
+        ] {
+            assert!(fires(binding, &us, &[side, T]), "{} should match its own side", binding);
+            assert!(!fires(binding, &us, &[other, T]), "{} should not match the other side", binding);
         }
     }
 
     #[test]
-    fn modifiers_can_be_pressed_in_any_order() {
-        let binding = parse("CTRL+ALT+T", &us());
-        let (ctrl, alt, t) = (Keys::LeftCtrl as u32, Keys::RightAlt as u32, Keys::T as u32);
-        assert!(matches(&binding, &[ctrl, alt, t]));
-        assert!(matches(&binding, &[alt, ctrl, t]));
-        assert!(!matches(&binding, &[ctrl, t]), "missing a modifier");
-        assert!(!matches(&binding, &[ctrl, alt, Keys::LeftShift as u32, t]), "extra modifier");
-        assert!(!matches(&binding, &[ctrl, ctrl, t]), "each part needs its own key");
+    fn modifier_only_bindings_match_in_any_order() {
+        use Keys::*;
+        let us = layout("us");
+        assert!(fires("SHIFT+ALT", &us, &[LeftShift, LeftAlt]));
+        assert!(fires("SHIFT+ALT", &us, &[LeftAlt, LeftShift]));
+        assert!(fires("MOD", &us, &[LeftMod]));
+        assert!(!fires("MOD", &us, &[LeftAlt, LeftMod]));
+    }
+
+    #[test]
+    fn assign_needs_a_key_per_part() {
+        assert!(assign(&[vec![1, 2], vec![3]], &[3, 2], &[]));
+        assert!(!assign(&[vec![1, 2], vec![3]], &[3], &[]), "missing a part");
+        assert!(!assign(&[vec![1, 2]], &[1, 2], &[]), "extra key");
+        assert!(assign(&[vec![1, 2]], &[1, 2], &[2]), "extra key that's optional");
     }
 }

@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::layout::Layout;
-use crate::parser::{matches, parse_binding, Keys};
+use crate::parser::{match_rank, parse_binding, Keys, Parsed};
 use crate::tracker::Observed;
 
 #[derive(Clone, Debug)]
@@ -26,9 +26,8 @@ enum Trigger {
 struct Binding {
     /// The combo as written in the config, e.g. "ALT+T"
     name: String,
-    /// The key codes that can satisfy every part of the combo, once looked
-    /// up in the layout by `resolve` (see `parse_binding`)
-    keys: Vec<Vec<u32>>,
+    /// The binding looked up in the layout, once `resolve` has run
+    parsed: Option<Parsed>,
     trigger: Trigger,
     action: Bindtype,
 }
@@ -109,7 +108,7 @@ impl ScriptManager {
                 debug!("Registered binding {:?} on {:?} => {:?}", binding, trigger, target);
                 // Keys are looked up in `resolve`, once the whole config has
                 // run and any keyboard{} setting is known.
-                let new = Binding { name: binding, keys: Vec::new(), trigger, action: Bindtype::Command(target) };
+                let new = Binding { name: binding, parsed: None, trigger, action: Bindtype::Command(target) };
                 actions_str.lock().unwrap().push(new);
                 Ok(())
             },
@@ -158,11 +157,11 @@ impl ScriptManager {
         let mut resolved: Vec<Binding> = Vec::new();
         for mut binding in actions.drain(..) {
             match parse_binding(&binding.name, layout) {
-                Ok(keys) => {
-                    debug!("Binding {:?} is keys {:?}", binding.name, keys);
-                    binding.keys = keys;
+                Ok(parsed) => {
+                    debug!("Binding {:?} is {:?}", binding.name, parsed);
+                    binding.parsed = Some(parsed);
                     let same = |existing: &&mut Binding| {
-                        existing.trigger == binding.trigger && same_parts(&existing.keys, &binding.keys)
+                        existing.trigger == binding.trigger && same_binding(&existing.parsed, &binding.parsed)
                     };
                     match resolved.iter_mut().find(|existing| same(existing)) {
                         Some(existing) => *existing = binding,
@@ -184,13 +183,16 @@ impl ScriptManager {
         self.lua.load(script).exec()
     }
 
-    /// Every registered binding as written in the config, with its key codes
-    /// and whether it runs on release.
-    pub fn bindings(&self) -> Vec<(String, Vec<Vec<u32>>, bool)> {
+    /// Every registered binding as written in the config, as looked up in
+    /// the layout, and whether it runs on release.
+    pub fn bindings(&self) -> Vec<(String, Parsed, bool)> {
         let actions = self.actions.lock().unwrap();
         actions
             .iter()
-            .map(|binding| (binding.name.clone(), binding.keys.clone(), binding.trigger == Trigger::Release))
+            .filter_map(|binding| {
+                let parsed = binding.parsed.clone()?;
+                Some((binding.name.clone(), parsed, binding.trigger == Trigger::Release))
+            })
             .collect()
     }
 
@@ -208,11 +210,11 @@ impl ScriptManager {
                 if let Some(cancelled) = pending.take() {
                     debug!("Cancelled {} (on release): another key was pressed", cancelled.fired.name);
                 }
-                if let Some(binding) = best_match(&actions, combo, Trigger::Press) {
+                if let Some(binding) = best_match(&actions, observed, Trigger::Press) {
                     debug!("Matched combo {:?} to {}", combo, binding.name);
                     outcome.fired.push(Fired::new(binding));
                 }
-                if let Some(binding) = best_match(&actions, combo, Trigger::Release) {
+                if let Some(binding) = best_match(&actions, observed, Trigger::Release) {
                     // Scrolls have no release of their own, so don't wait for them.
                     let held: Vec<u32> = combo.iter().copied().filter(|key| !is_scroll(*key)).collect();
                     if held.is_empty() {
@@ -269,9 +271,14 @@ fn parse_options(binding: &str, options: Option<Table>) -> Result<Trigger, mlua:
     Ok(trigger)
 }
 
-/// Whether two bindings have the same parts, in any order.
-fn same_parts(a: &[Vec<u32>], b: &[Vec<u32>]) -> bool {
-    a.len() == b.len() && a.iter().all(|part| b.contains(part))
+/// Whether two bindings are the same keys, with the held parts in any order.
+fn same_binding(a: &Option<Parsed>, b: &Option<Parsed>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.target == b.target && a.held.len() == b.held.len() && a.held.iter().all(|part| b.held.contains(part))
+        }
+        _ => false,
+    }
 }
 
 fn is_scroll(key: u32) -> bool {
@@ -280,14 +287,21 @@ fn is_scroll(key: u32) -> bool {
         .any(|scroll| scroll as u32 == key)
 }
 
-/// The binding with the given trigger to run for a pressed combo. When
-/// several match, e.g. ALT+E and RIGHTALT+E for Right Alt+E, the most
-/// specific one (fewest accepted keys) wins.
-fn best_match<'a>(actions: &'a [Binding], combo: &[u32], trigger: Trigger) -> Option<&'a Binding> {
+/// The binding with the given trigger to run for a key press. When several
+/// match, the one matching most directly wins (see `match_rank`), then the
+/// most specific one (fewest accepted keys), e.g. RIGHTALT+E over ALT+E for
+/// Right Alt+E.
+fn best_match<'a>(actions: &'a [Binding], observed: &Observed, trigger: Trigger) -> Option<&'a Binding> {
     actions
         .iter()
-        .filter(|binding| binding.trigger == trigger && matches(&binding.keys, combo))
-        .min_by_key(|binding| binding.keys.iter().map(Vec::len).sum::<usize>())
+        .filter(|binding| binding.trigger == trigger)
+        .filter_map(|binding| {
+            let parsed = binding.parsed.as_ref()?;
+            let rank = match_rank(parsed, observed)?;
+            Some(((rank, parsed.choices()), binding))
+        })
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, binding)| binding)
 }
 
 #[cfg(test)]
@@ -299,14 +313,14 @@ mod tests {
         let manager = ScriptManager::new();
         manager.register_functions().unwrap();
         manager.load_script(config).unwrap();
-        manager.resolve(&Layout::from_names("us", "", "", "test").unwrap()).unwrap();
+        manager.resolve(&us()).unwrap();
         manager
     }
 
     /// Feeds key presses and releases through a tracker and the manager,
     /// returning the names of everything that fired.
     fn fire(manager: &ScriptManager, events: &[(Keys, KeyState)]) -> Vec<String> {
-        let mut tracker = Tracker::new(us_modifiers());
+        let mut tracker = Tracker::new(&us());
         events
             .iter()
             .flat_map(|(key, state)| manager.handle(&tracker.key(*key as u32, *state)).fired)
@@ -316,8 +330,8 @@ mod tests {
 
     use KeyState::{Pressed as Down, Released as Up};
 
-    fn us_modifiers() -> Vec<u32> {
-        Layout::from_names("us", "", "", "test").unwrap().modifier_keys()
+    fn us() -> Layout {
+        Layout::from_names("us", "", "", "test").unwrap()
     }
 
     #[test]
@@ -336,7 +350,7 @@ mod tests {
     #[test]
     fn release_binding_waits_until_every_key_is_released() {
         let manager = manager(r#"bind("ALT+1", "", { on = "release" })"#);
-        let mut tracker = Tracker::new(us_modifiers());
+        let mut tracker = Tracker::new(&us());
         let mut step = |key: Keys, state| manager.handle(&tracker.key(key as u32, state));
 
         assert!(step(Keys::LeftAlt, Down).fired.is_empty());

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -31,6 +32,26 @@ impl Modifier {
             Modifier::Super => &["Mod4", "Super"],
         }
     }
+}
+
+/// Where a keysym is typed: the keys, the modifiers they need, and the
+/// layout (xkb group) they're in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub keys: Vec<u32>,
+    pub modifiers: Vec<Modifier>,
+    pub layout: u32,
+}
+
+/// What a key typed when it was pressed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typed {
+    /// What it typed with the modifiers that were held, e.g. `>` for Shift+.
+    pub keysym: Keysym,
+    /// What it types with no modifiers, e.g. `.`
+    pub base: Keysym,
+    /// The modifiers used up in typing it, e.g. Shift for `>`
+    pub consumed: Vec<Modifier>,
 }
 
 /// The keyboard layout that key names in bindings are looked up in.
@@ -76,7 +97,7 @@ impl Layout {
     /// first layout that has it, at the lowest level. Keys that type it
     /// without modifiers all come back, e.g. both Return keys; otherwise
     /// only the first.
-    pub fn find(&self, keysym: Keysym) -> Option<(Vec<u32>, Vec<Modifier>)> {
+    pub fn find(&self, keysym: Keysym) -> Option<Found> {
         for layout in 0..self.keymap.num_layouts() {
             for level in 0..4 {
                 let mut keys = self
@@ -91,7 +112,7 @@ impl Layout {
                 if level == 0 {
                     found.extend(keys.map(|key| key.raw() - EVDEV_OFFSET));
                 }
-                return Some((found, modifiers));
+                return Some(Found { keys: found, modifiers, layout });
             }
         }
         None
@@ -111,6 +132,17 @@ impl Layout {
             })
             .map(|key| key.raw() - EVDEV_OFFSET)
             .collect()
+    }
+
+    /// Follows what this layout types, starting in its first layout.
+    pub fn typing(&self) -> Typing {
+        let mut modifiers = HashMap::new();
+        for modifier in Modifier::ALL {
+            for key in self.keys_for(modifier) {
+                modifiers.entry(key).or_insert(modifier);
+            }
+        }
+        Typing { state: xkb::State::new(&self.keymap), keymap: self.keymap.clone(), modifiers }
     }
 
     /// Every key that acts as a modifier when held.
@@ -154,6 +186,48 @@ impl Layout {
             .collect();
         modifiers.dedup();
         modifiers
+    }
+}
+
+/// Follows what the keyboard types, from every key event wbindkeys sees.
+pub struct Typing {
+    state: xkb::State,
+    keymap: xkb::Keymap,
+    modifiers: HashMap<u32, Modifier>,
+}
+
+impl Typing {
+    /// The modifier a key acts as, if any.
+    pub fn modifier_of(&self, key: u32) -> Option<Modifier> {
+        self.modifiers.get(&key).copied()
+    }
+
+    /// Feeds a key press or release. For a press, returns what the key
+    /// types, worked out before the press itself changes the state.
+    pub fn key(&mut self, key: u32, pressed: bool) -> Option<Typed> {
+        let keycode = xkb::Keycode::new(key + EVDEV_OFFSET);
+        let typed = pressed.then(|| {
+            let layout = self.state.key_get_layout(keycode);
+            let base = self.keymap.key_get_syms_by_level(keycode, layout, 0).first().copied();
+            // xkb lists every modifier that could change the key's level, so
+            // keep the ones actually in effect.
+            let consumed =
+                self.state.key_get_consumed_mods(keycode) & self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+            Typed {
+                keysym: self.state.key_get_one_sym(keycode),
+                base: base.unwrap_or(Keysym::NoSymbol),
+                consumed: (0..self.keymap.num_mods())
+                    .filter(|index| consumed & (1 << index) != 0)
+                    .filter_map(|index| {
+                        let name = self.keymap.mod_get_name(index);
+                        Modifier::ALL.into_iter().find(|modifier| modifier.xkb_names().contains(&name))
+                    })
+                    .collect(),
+            }
+        });
+        let direction = if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up };
+        self.state.update_key(keycode, direction);
+        typed
     }
 }
 
@@ -247,7 +321,7 @@ mod tests {
     }
 
     fn find_char(layout: &Layout, ch: char) -> Option<(Vec<u32>, Vec<Modifier>)> {
-        layout.find(xkb::utf32_to_keysym(ch as u32))
+        layout.find(xkb::utf32_to_keysym(ch as u32)).map(|found| (found.keys, found.modifiers))
     }
 
     #[test]
@@ -279,7 +353,7 @@ mod tests {
     #[test]
     fn layout_options_are_followed() {
         let swapped = Layout::from_names("us", "", "caps:swapescape", "test").unwrap();
-        assert_eq!(swapped.find(Keysym::Escape).map(|(keys, _)| keys), Some(vec![58])); // KEY_CAPSLOCK
+        assert_eq!(swapped.find(Keysym::Escape).map(|found| found.keys), Some(vec![58])); // KEY_CAPSLOCK
         let caps_ctrl = Layout::from_names("us", "", "caps:ctrl_modifier", "test").unwrap();
         assert_eq!(caps_ctrl.keys_for(Modifier::Ctrl), vec![29, 58, 97]); // Left Ctrl, Caps Lock, Right Ctrl
         assert!(caps_ctrl.modifier_keys().contains(&58));
@@ -294,5 +368,27 @@ mod tests {
         let fr = layout("fr");
         assert_eq!(fr.keys_for(Modifier::Alt), vec![56]);
         assert_eq!(fr.keys_for(Modifier::AltGr), vec![100]);
+    }
+
+    #[test]
+    fn typing_follows_held_modifiers() {
+        let mut typing = layout("us").typing();
+        let typed = typing.key(52, true).unwrap(); // KEY_DOT
+        assert_eq!((typed.keysym, typed.base, typed.consumed), (Keysym::period, Keysym::period, vec![]));
+        typing.key(52, false);
+
+        typing.key(42, true); // Left Shift
+        let typed = typing.key(52, true).unwrap();
+        assert_eq!((typed.keysym, typed.base), (Keysym::greater, Keysym::period));
+        assert_eq!(typed.consumed, vec![Modifier::Shift]);
+        assert_eq!(typing.modifier_of(42), Some(Modifier::Shift));
+    }
+
+    #[test]
+    fn typing_on_swedish() {
+        let mut typing = layout("se").typing();
+        typing.key(42, true); // Left Shift
+        assert_eq!(typing.key(52, true).unwrap().keysym, Keysym::colon); // Shift+. types :
+        assert_eq!(typing.key(86, true).unwrap().keysym, Keysym::greater); // Shift+<> types >
     }
 }

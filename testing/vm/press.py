@@ -27,6 +27,8 @@ US_CASES = [
     ("Super+Shift+7 (&)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_7], {"mod-amp"}),
     ("Shift+Super+7 (&)", [e.KEY_LEFTSHIFT, e.KEY_LEFTMETA, e.KEY_7], {"mod-amp"}),
     ("Super+7 (no Shift)", [e.KEY_LEFTMETA, e.KEY_7], set()),
+    ("Super+Shift+. (>)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_DOT], {"mod-greater"}),
+    ("Super+. (no Shift)", [e.KEY_LEFTMETA, e.KEY_DOT], set()),
     ("RightSuper+RightShift+- (QWERTY _)", [e.KEY_RIGHTMETA, e.KEY_RIGHTSHIFT, e.KEY_MINUS], {"mod-shift-dash"}),
     ("LeftAlt+E", [e.KEY_LEFTALT, e.KEY_E], {"alt-e"}),
     ("RightAlt+E", [e.KEY_RIGHTALT, e.KEY_E], {"alt-e"}),
@@ -51,8 +53,25 @@ FR_CASES = [
     ("Super+AltGr+0 (@)", [e.KEY_LEFTMETA, e.KEY_RIGHTALT, e.KEY_0], {"mod-at"}),
 ]
 
+SE_CASES = [
+    ("Super+Shift+<> key (>)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_102ND], {"mod-greater"}),
+    ("Super+Shift+. (:)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_DOT], {"mod-colon"}),
+    ("Super+AltGr+<> key (|)", [e.KEY_LEFTMETA, e.KEY_RIGHTALT, e.KEY_102ND], {"mod-bar"}),
+    ("Super+<> key (<)", [e.KEY_LEFTMETA, e.KEY_102ND], set()),
+]
+
+US_SE_CASES = [
+    ("Super+å key (second layout)", [e.KEY_LEFTMETA, e.KEY_LEFTBRACE], {"mod-aring"}),
+    ("Super+Shift+. (>)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_DOT], {"mod-greater"}),
+]
+
 # (name, config directory next to this script, cases)
-SUITES = [("us", "us", US_CASES), ("fr", "fr", FR_CASES)]
+SUITES = [
+    ("us", "us", US_CASES),
+    ("fr", "fr", FR_CASES),
+    ("se", "se", SE_CASES),
+    ("us,se", "us-se", US_SE_CASES),
+]
 
 
 def press(keyboard, keys):
@@ -96,7 +115,7 @@ def check_record(keyboard, binary, env):
         ("started", started),
         ("exited cleanly", status == 0),
         ("lists the keyboard", any(l.startswith("# device added") and "wbindkeys-e2e keyboard" in l for l in lines)),
-        ("lists bindings", "# binding MOD+8 => [[125,126],[9]]" in lines),
+        ("lists bindings", "# binding MOD+8 => hold [[125,126]] and type 8" in lines),
         ("Super+8 matched MOD+8", any("KEY_8" in l and "[125,9]" in l and l.endswith("MOD+8") for l in lines)),
         ("finished", any(l.startswith("# stopped after 4 events") for l in lines)),
     ]

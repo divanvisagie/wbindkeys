@@ -215,10 +215,18 @@ keysym name</a>, like <code>XF86AudioMute</code></td>
 </tr>
 </tbody>
 </table>
-<p>A character that needs Shift or AltGr adds it to the binding: on a US
-keyboard <code>MOD+&amp;</code> is Super+Shift+7, and on French
-<code>MOD+@</code> is Super+AltGr+0. With several layouts, characters
-are looked up in the first one, then the others.</p>
+<p>Characters are matched by what you type: <code>MOD+&gt;</code> runs
+when you type <code>&gt;</code> with Super held, whichever key and Shift
+or AltGr that takes in your layout (Shift and <code>.</code> on US,
+Shift and the <code>&lt;&gt;</code> key on Swedish). Writing the
+modifier as well is fine, so <code>MOD+SHIFT+&gt;</code>, and bindings
+like <code>SHIFT+A</code> and <code>MOD+SHIFT+7</code> match the key
+with Shift held, as before. A binding has one key besides its modifiers
+(and <code>SPACE</code>, which can be held like one).</p>
+<p>With several layouts, characters are matched in the first one.
+wbindkeys can't tell when you switch layouts, so characters only a later
+layout has, like <code>å</code> with <code>us,se</code>, match the key
+that types them in that layout.</p>
 <p><code>ALT</code>, <code>CTRL</code>, <code>SHIFT</code>,
 <code>MOD</code> and <code>ALTGR</code> match every key that acts as
 that modifier, on either side of the keyboard, including keys your

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::parser::Keys;
+use crate::parser::{Parsed, Target};
 use crate::script_manager::Outcome;
 use crate::tracker::{Observed, Tracker};
 
@@ -76,15 +77,15 @@ pub fn record(output: &Path) -> Result<(), String> {
         }
     };
     recording.line(&format!("# layout from {}: {}", layout.source, layout.names().join(", ")))?;
-    for (name, keys, on_release) in script_manager.iter().flat_map(|script_manager| script_manager.bindings()) {
+    for (name, parsed, on_release) in script_manager.iter().flat_map(|script_manager| script_manager.bindings()) {
         let trigger = if on_release { " on release" } else { "" };
-        recording.line(&format!("# binding {}{} => {}", name, trigger, format_choices(&keys)))?;
+        recording.line(&format!("# binding {}{} => {}", name, trigger, describe_binding(&parsed)))?;
     }
 
     recording.line("#")?;
     recording.line(&format!(
-        "# {:>8}  {:<8} {:>5}  {:<18} {:<9} {:<20} {}",
-        "time", "device", "code", "key", "state", "combo", "binding"
+        "# {:>8}  {:<8} {:>5}  {:<18} {:<9} {:<14} {:<20} {}",
+        "time", "device", "code", "key", "state", "types", "combo", "binding"
     ))?;
 
     unsafe {
@@ -92,7 +93,7 @@ pub fn record(output: &Path) -> Result<(), String> {
     }
 
     let mut input = crate::open_input();
-    let mut tracker = Tracker::new(layout.modifier_keys());
+    let mut tracker = Tracker::new(&layout);
     let mut devices = 0;
     let mut events = 0;
     let mut start_usec = None;
@@ -167,13 +168,18 @@ fn format_event(seconds: f64, device: &str, observed: &Observed, binding: &str) 
         Some(combo) => format!("[{}]", combo.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
         None => "-".to_string(),
     };
+    let typed = match &observed.typed {
+        Some(typed) => keysym_name(typed.keysym),
+        None => "-".to_string(),
+    };
     format!(
-        "  {:>8.3}  {:<8} {:>5}  {:<18} {:<9} {:<20} {}",
+        "  {:>8.3}  {:<8} {:>5}  {:<18} {:<9} {:<14} {:<20} {}",
         seconds,
         device,
         observed.key,
         key_name(observed.key),
         state,
+        typed,
         combo,
         binding
     )
@@ -193,13 +199,31 @@ fn key_name(code: u32) -> String {
     }
 }
 
-/// "[[56,100],[20]]" for ALT+T
-fn format_choices(keys: &[Vec<u32>]) -> String {
-    let parts: Vec<String> = keys
+/// e.g. "hold [[56,100]] and type t" for ALT+T
+fn describe_binding(parsed: &Parsed) -> String {
+    let parts: Vec<String> = parsed
+        .held
         .iter()
         .map(|choices| format!("[{}]", choices.iter().map(u32::to_string).collect::<Vec<_>>().join(",")))
         .collect();
-    format!("[{}]", parts.join(","))
+    let held = format!("[{}]", parts.join(","));
+    match &parsed.target {
+        Target::Typed { keysym, elsewhere: None } => format!("hold {} and type {}", held, keysym_name(*keysym)),
+        Target::Typed { keysym, elsewhere: Some(found) } => format!(
+            "hold {} and type {} (key {:?} in layout {})",
+            held,
+            keysym_name(*keysym),
+            found.keys,
+            found.layout + 1
+        ),
+        Target::Pointer(key) => format!("hold {} and press {}", held, key_name(*key)),
+        Target::Modifiers => format!("hold {}", held),
+    }
+}
+
+/// xkb's name for a keysym, e.g. "greater" for >
+fn keysym_name(keysym: xkbcommon::xkb::Keysym) -> String {
+    xkbcommon::xkb::keysym_get_name(keysym)
 }
 
 fn describe_device(device: &Device) -> String {
@@ -244,20 +268,19 @@ mod tests {
 
     #[test]
     fn events_are_written_in_columns() {
-        let pressed = Observed {
-            key: Keys::Num8 as u32,
-            state: KeyState::Pressed,
-            combo: Some(vec![Keys::LeftMod as u32, Keys::Num8 as u32]),
-        };
+        let layout = crate::layout::Layout::from_names("us", "", "", "test").unwrap();
+        let mut tracker = Tracker::new(&layout);
+        tracker.key(Keys::LeftMod as u32, KeyState::Pressed);
+        let pressed = tracker.key(Keys::Num8 as u32, KeyState::Pressed);
         assert_eq!(
             format_event(1.5, "event3", &pressed, "MOD+8"),
-            "     1.500  event3       9  KEY_8              pressed   [125,9]              MOD+8"
+            "     1.500  event3       9  KEY_8              pressed   8              [125,9]              MOD+8"
         );
 
-        let released = Observed { key: Keys::LeftMod as u32, state: KeyState::Released, combo: None };
+        let released = tracker.key(Keys::LeftMod as u32, KeyState::Released);
         assert_eq!(
             format_event(1.75, "event3", &released, "-"),
-            "     1.750  event3     125  KEY_LEFTMETA       released  -                    -"
+            "     1.750  event3     125  KEY_LEFTMETA       released  -              -                    -"
         );
     }
 
@@ -269,7 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn bindings_list_their_key_choices() {
-        assert_eq!(format_choices(&[vec![56, 100], vec![20]]), "[[56,100],[20]]");
+    fn bindings_say_what_to_hold_and_type() {
+        let layout = crate::layout::Layout::from_names("us,se", "", "", "test").unwrap();
+        let describe = |binding| describe_binding(&crate::parser::parse_binding(binding, &layout).unwrap());
+        assert_eq!(describe("ALT+T"), "hold [[56,100]] and type t");
+        assert_eq!(describe("MOD+>"), "hold [[125,126]] and type greater");
+        assert_eq!(describe("MOD+å"), "hold [[125,126]] and type aring (key [26] in layout 2)");
+        assert_eq!(describe("MOD+Mouse4"), "hold [[125,126]] and press BTN_SIDE");
+        assert_eq!(describe("SHIFT+ALT"), "hold [[42,54],[56,100]]");
     }
 }
