@@ -22,3 +22,6 @@ jobs:
 
     - name: Run check
       run: make check
+
+    - name: Run tests
+      run: cargo test
