@@ -59,7 +59,7 @@ lxc exec "$VM" -- rm -rf "$GUEST_DIR"
 lxc exec "$VM" -- mkdir -p "$GUEST_DIR"
 lxc file push --quiet "$BIN" "$VM$GUEST_DIR/wbindkeys"
 lxc file push --quiet "$HERE/press.py" "$VM$GUEST_DIR/press.py"
-lxc file push --quiet --recursive "$HERE/us" "$HERE/fr" "$HERE/se" "$HERE/us-se" "$VM$GUEST_DIR/"
+lxc file push --quiet --recursive "$HERE/us" "$HERE/fr" "$HERE/se" "$HERE/us-se" "$HERE/v0.3" "$VM$GUEST_DIR/"
 
 echo "Running the end-to-end test in $VM..."
 status=0

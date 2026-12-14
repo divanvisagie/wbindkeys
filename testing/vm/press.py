@@ -65,12 +65,38 @@ US_SE_CASES = [
     ("Super+Shift+. (>)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_DOT], {"mod-greater"}),
 ]
 
+# The cases from wbindkeys 0.3's end-to-end test, run against its config
+# unchanged, so configs written then keep working. The only one changed is
+# Alt+Ctrl+T, which 0.3 wrongly ignored because the modifiers were pressed out
+# of order.
+V0_3_CASES = [
+    ("Super+8 (AZERTY _)", [e.KEY_LEFTMETA, e.KEY_8], {"mod-8"}),
+    ("8 alone", [e.KEY_8], set()),
+    ("Super+1 (AZERTY &)", [e.KEY_LEFTMETA, e.KEY_1], {"mod-1"}),
+    ("1 alone", [e.KEY_1], set()),
+    ("Super+Shift+7 (QWERTY &)", [e.KEY_LEFTMETA, e.KEY_LEFTSHIFT, e.KEY_7], {"mod-shift-7"}),
+    ("RightSuper+RightShift+- (QWERTY _)", [e.KEY_RIGHTMETA, e.KEY_RIGHTSHIFT, e.KEY_MINUS], {"mod-shift-dash"}),
+    ("LeftAlt+E", [e.KEY_LEFTALT, e.KEY_E], {"alt-e"}),
+    ("RightAlt+E", [e.KEY_RIGHTALT, e.KEY_E], {"alt-e"}),
+    ("RightAlt+T", [e.KEY_RIGHTALT, e.KEY_T], {"rightalt-t"}),
+    ("LeftAlt+T", [e.KEY_LEFTALT, e.KEY_T], set()),
+    ("LeftAlt+K", [e.KEY_LEFTALT, e.KEY_K], {"alt-k"}),
+    ("RightAlt+K", [e.KEY_RIGHTALT, e.KEY_K], {"rightalt-k"}),
+    ("Ctrl+Alt+T", [e.KEY_LEFTCTRL, e.KEY_LEFTALT, e.KEY_T], {"ctrl-alt-t"}),
+    ("Alt+Ctrl+T (any order)", [e.KEY_LEFTALT, e.KEY_LEFTCTRL, e.KEY_T], {"ctrl-alt-t"}),
+    ("RightCtrl alone", [e.KEY_RIGHTCTRL], {"rightctrl"}),
+    ("Shift+Alt", [e.KEY_LEFTSHIFT, e.KEY_LEFTALT], {"shift-alt"}),
+    ("Super tapped alone", [e.KEY_LEFTMETA], {"mod-tap"}),
+    ("Alt+1 (on release)", [e.KEY_LEFTALT, e.KEY_1], {"alt-1-release"}),
+]
+
 # (name, config directory next to this script, cases)
 SUITES = [
     ("us", "us", US_CASES),
     ("fr", "fr", FR_CASES),
     ("se", "se", SE_CASES),
     ("us,se", "us-se", US_SE_CASES),
+    ("v0.3", "v0.3", V0_3_CASES),
 ]
 
 
